@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
 import { sha256 } from '../wire/frame.mjs';
+import { MAX_VOLUMES } from '../wire/logical.mjs';
 import { assertStateIndexes } from './state-index.mjs';
 
 const SCHEMA = 1;
@@ -40,17 +41,83 @@ export function readRegular(path, limit) {
   }
 }
 
-function sameIdentity(first, second) {
+export function identityLength(identity) {
+  return identity?.kind === 'volumes' ? identity.logicalLength : identity?.capture?.length;
+}
+
+function sameCaptureIdentity(first, second) {
   return first?.capture?.sha256 === second?.capture?.sha256 &&
-    first?.capture?.length === second?.capture?.length &&
-    first?.calibrationSha256 === second?.calibrationSha256;
+    first?.capture?.length === second?.capture?.length;
+}
+
+function sameVolumeIdentity(first, second) {
+  if (first?.manifestSha256 !== second?.manifestSha256 ||
+      first?.logicalLength !== second?.logicalLength ||
+      !Array.isArray(first?.volumes) || !Array.isArray(second?.volumes) ||
+      first.volumes.length !== second.volumes.length) {
+    return false;
+  }
+  return first.volumes.every((volume, index) => {
+    const other = second.volumes[index];
+    return volume?.id === other?.id &&
+      volume.logicalStart === other.logicalStart &&
+      volume.physicalStart === other.physicalStart &&
+      volume.length === other.length &&
+      volume.present === other.present &&
+      volume.sha256 === other.sha256;
+  });
+}
+
+export function identityMatches(first, second) {
+  if (!first || !second || first.calibrationSha256 !== second.calibrationSha256) {
+    return false;
+  }
+  const firstKind = first.kind === 'volumes' ? 'volumes' : 'capture';
+  const secondKind = second.kind === 'volumes' ? 'volumes' : 'capture';
+  if (firstKind !== secondKind) {
+    return false;
+  }
+  return firstKind === 'volumes'
+    ? sameVolumeIdentity(first, second)
+    : sameCaptureIdentity(first, second);
+}
+
+// Backwards-compatible internal alias.
+const sameIdentity = identityMatches;
+
+function validCaptureIdentity(value) {
+  return HASH.test(value?.capture?.sha256 ?? '') &&
+    Number.isSafeInteger(value?.capture?.length) &&
+    value.capture.length >= 0;
+}
+
+function validVolumeIdentity(value) {
+  if (!HASH.test(value?.manifestSha256 ?? '') ||
+      !Number.isSafeInteger(value?.logicalLength) || value.logicalLength < 0 ||
+      !Array.isArray(value?.volumes) || value.volumes.length < 1 ||
+      value.volumes.length > MAX_VOLUMES) {
+    return false;
+  }
+  const ids = new Set();
+  return value.volumes.every(volume => {
+    if (!volume || typeof volume.id !== 'string' || volume.id === '' || ids.has(volume.id) ||
+        !Number.isSafeInteger(volume.logicalStart) || volume.logicalStart < 0 ||
+        !Number.isSafeInteger(volume.physicalStart) || volume.physicalStart < 0 ||
+        !Number.isSafeInteger(volume.length) || volume.length < 1 ||
+        volume.logicalStart + volume.length > value.logicalLength ||
+        typeof volume.present !== 'boolean') {
+      return false;
+    }
+    ids.add(volume.id);
+    return volume.present ? HASH.test(volume.sha256 ?? '') : volume.sha256 === null;
+  });
 }
 
 function validIdentity(value) {
-  return HASH.test(value?.capture?.sha256 ?? '') &&
-    Number.isSafeInteger(value?.capture?.length) &&
-    value.capture.length >= 0 &&
-    HASH.test(value?.calibrationSha256 ?? '');
+  if (!HASH.test(value?.calibrationSha256 ?? '')) {
+    return false;
+  }
+  return value.kind === 'volumes' ? validVolumeIdentity(value) : validCaptureIdentity(value);
 }
 
 function checkWorkspace(path, create) {
@@ -79,9 +146,11 @@ function assertEnvelope(value, generation) {
     throw new Error('checkpoint envelope is invalid at generation ' + generation);
   }
   const state = body.state;
+  const bound = identityLength(body.identity);
   if (!state || !Number.isSafeInteger(state.cursor) || state.cursor < 0 ||
-      state.cursor > body.identity.capture.length || typeof state.endOfCapture !== 'boolean' ||
-      (state.endOfCapture && state.cursor !== body.identity.capture.length) ||
+      !Number.isSafeInteger(bound) || state.cursor > bound ||
+      typeof state.endOfCapture !== 'boolean' ||
+      (state.endOfCapture && state.cursor !== bound) ||
       !Array.isArray(state.events) || !Array.isArray(state.cycles) || !Array.isArray(state.boots) ||
       (state.events.at(-1)?.end ?? 0) !== state.cursor) {
     throw new Error('checkpoint cursor or evidence index is inconsistent at generation ' + generation);

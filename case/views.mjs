@@ -58,19 +58,64 @@ function summarizeEvents(events) {
   const outcomes = {};
   let discardedBytes = 0;
   let unseenPackets = 0;
+  const breakCounts = {};
+  let storageGapBytes = 0;
+  let missingVolumeBytes = 0;
+  let conflictBytes = 0;
   for (const event of events) {
     if (event.type === 'discarded-bytes') {
       discardedBytes += event.end - event.offset;
+    } else if (event.type === 'storage-gap') {
+      storageGapBytes += event.end - event.offset;
+      increment(breakCounts, event.type);
+    } else if (event.type === 'missing-volume') {
+      missingVolumeBytes += event.end - event.offset;
+      increment(breakCounts, event.type);
+    } else if (event.type === 'overlap-conflict') {
+      conflictBytes += event.end - event.offset;
+      increment(breakCounts, event.type);
     } else {
       increment(outcomes, event.outcome);
       unseenPackets += event.missing ?? 0;
     }
   }
-  return { outcomes, discardedBytes, unseenPackets };
+  return {
+    outcomes,
+    discardedBytes,
+    unseenPackets,
+    breakCounts,
+    storageGapBytes,
+    missingVolumeBytes,
+    conflictBytes
+  };
+}
+
+function volumeReport(entry, state) {
+  const identity = entry.body.identity;
+  if (identity.kind !== 'volumes') {
+    return null;
+  }
+  const paths = new Map((state.volume?.entries ?? []).map(volume => [volume.id, volume.path]));
+  return {
+    schema: 1,
+    manifestSha256: identity.manifestSha256,
+    logicalLength: identity.logicalLength,
+    entries: identity.volumes.map(volume => ({
+      id: volume.id,
+      path: paths.get(volume.id) ?? null,
+      present: volume.present,
+      sha256: volume.sha256,
+      logicalRange: { offset: volume.logicalStart, end: volume.logicalStart + volume.length },
+      physicalRange: { offset: volume.physicalStart ?? 0, end: (volume.physicalStart ?? 0) + volume.length }
+    })),
+    overlaps: state.volume?.overlaps ?? [],
+    conflicts: state.volume?.conflicts ?? []
+  };
 }
 
 export function report(entry) {
   const state = requireCase(entry);
+  const volumes = volumeReport(entry, state);
   return {
     schema: 1,
     inputs: entry.body.identity,
@@ -85,7 +130,8 @@ export function report(entry) {
       passesObserved: state.active.passes.length,
       passesExpected: state.active.repeats + 1
     } : null,
-    telemetry: summarizeEvents(state.events)
+    telemetry: summarizeEvents(state.events),
+    ...(volumes ? { volumes } : {})
   };
 }
 

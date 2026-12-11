@@ -1,6 +1,7 @@
 import { anchorClock, observeClock, packetTime, startClock } from './clock.mjs';
 import { selectCalibration } from '../optics/calibration.mjs';
 import { estimateSpectrum } from '../optics/estimate.mjs';
+import { BREAK_EVENT_TYPES } from '../wire/logical.mjs';
 
 export const MAX_EVENTS = 20_000;
 const CANCEL_REASONS = ['operator', 'lamp-interlock', 'power-transition'];
@@ -25,6 +26,7 @@ function point(packet, clock) {
     end: packet.end,
     seq: packet.seq,
     digest: packet.digest,
+    sources: packet.sources ?? null,
     time: packetTime(clock, packet)
   };
 }
@@ -204,8 +206,11 @@ export function applyEvent(state, event, catalog) {
   if (state.events.length >= MAX_EVENTS) {
     throw new Error('capture exceeds the forensic event limit');
   }
-  if (event.type === 'discarded-bytes') {
-    interrupt(state, 'discarded-bytes', event.offset, event.end);
+  if (event.type === 'discarded-bytes' || BREAK_EVENT_TYPES.has(event.type)) {
+    // Every non-packet span is a byte-level break: corrupt frame residue, a
+    // storage hole, a declared-but-absent volume or a conflicting overlap.
+    // The event type itself is the stable interruption reason.
+    interrupt(state, event.type, event.offset, event.end);
     if (state.currentBoot) {
       state.currentBoot.clock.anchor = null;
     }

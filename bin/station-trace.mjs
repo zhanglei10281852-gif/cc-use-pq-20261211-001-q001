@@ -4,25 +4,25 @@ import { parseArgs } from 'node:util';
 import { scan, verify } from '../case/workflow.mjs';
 import { lastCheckpoint } from '../case/checkpoints.mjs';
 import { audit, explain, report } from '../case/views.mjs';
-import { witnessCycle } from '../case/witness.mjs';
+import { witnessCycle, witnessVolumeCycle } from '../case/witness.mjs';
 import { compare } from '../case/compare.mjs';
 
 const help = [
-  'station-trace scan --capture <file> --calibration <file> --case <directory> [--limit <events>]',
-  'station-trace verify --capture <file> --calibration <file> --case <directory>',
+  'station-trace scan --calibration <file> --case <directory> (--capture <file> | --manifest <volume-manifest.json>) [--limit <events>]',
+  'station-trace verify --calibration <file> --case <directory> (--capture <file> | --manifest <volume-manifest.json>)',
   'station-trace report --case <directory> [--generation <number>]',
   'station-trace explain --case <directory> --cycle <boot>:<cycle> [--generation <number>]',
-  'station-trace witness --case <directory> --capture <file> --cycle <boot>:<cycle> [--generation <number>]',
+  'station-trace witness --case <directory> --cycle <boot>:<cycle> (--capture <file> | --manifest <volume-manifest.json>) [--generation <number>]',
   'station-trace compare --case <directory> --from <generation> --to <generation>',
   'station-trace audit --case <directory> [--offset <bytes>] [--limit <events>] [--generation <number>]'
 ].join('\n');
 
 const actions = {
-  scan: { required: ['case', 'capture', 'calibration'], optional: ['limit'] },
-  verify: { required: ['case', 'capture', 'calibration'], optional: [] },
+  scan: { required: ['case', 'calibration'], optional: ['capture', 'manifest', 'volumes', 'volume-manifest', 'volume-list', 'limit'] },
+  verify: { required: ['case', 'calibration'], optional: ['capture', 'manifest', 'volumes', 'volume-manifest', 'volume-list'] },
   report: { required: ['case'], optional: ['generation'] },
   explain: { required: ['case', 'cycle'], optional: ['generation'] },
-  witness: { required: ['case', 'cycle', 'capture'], optional: ['generation'] },
+  witness: { required: ['case', 'cycle'], optional: ['capture', 'manifest', 'volumes', 'volume-manifest', 'volume-list', 'generation'] },
   compare: { required: ['case', 'from', 'to'], optional: [] },
   audit: { required: ['case'], optional: ['offset', 'limit', 'generation'] }
 };
@@ -32,6 +32,28 @@ function unsigned(value, option) {
     throw new Error('--' + option + ' must be an unsigned safe integer');
   }
   return Number(value);
+}
+
+function manifestPathFrom(values) {
+  const candidates = [
+    values.manifest,
+    values.volumes,
+    values['volume-manifest'] ?? values.volumeManifest,
+    values['volume-list'] ?? values.volumeList
+  ].filter(value => typeof value === 'string' && value !== '');
+  if (candidates.length > 1) {
+    throw new Error('only one volume manifest option may be supplied');
+  }
+  return candidates[0] ?? null;
+}
+
+function resolveInput(values, command) {
+  const capturePath = values.capture ?? null;
+  const manifestPath = manifestPathFrom(values);
+  if (Boolean(capturePath) === Boolean(manifestPath)) {
+    throw new Error(command + ' requires exactly one of --capture or --manifest');
+  }
+  return { capturePath, manifestPath };
 }
 
 function run(argv) {
@@ -59,7 +81,8 @@ function run(argv) {
   let output;
   if (command === 'scan' || command === 'verify') {
     const action = command === 'scan' ? scan : verify;
-    output = action({ casePath, capturePath: values.capture, calibrationPath: values.calibration, limit });
+    const input = resolveInput(values, command);
+    output = action({ casePath, calibrationPath: values.calibration, limit, ...input });
   } else if (command === 'compare') {
     output = compare(casePath, unsigned(values.from, 'from'), unsigned(values.to, 'to'));
   } else {
@@ -71,9 +94,14 @@ function run(argv) {
       if (!/^[1-9]\d{0,9}:[1-9]\d{0,9}$/.test(values.cycle)) {
         throw new Error('--cycle must use the decimal boot:cycle key');
       }
-      output = command === 'witness'
-        ? witnessCycle(entry, values.capture, values.cycle)
-        : explain(entry, values.cycle);
+      if (command === 'explain') {
+        output = explain(entry, values.cycle);
+      } else {
+        const input = resolveInput(values, 'witness');
+        output = input.manifestPath
+          ? witnessVolumeCycle(entry, input.manifestPath, values.cycle)
+          : witnessCycle(entry, input.capturePath, values.cycle);
+      }
     } else {
       const offset = values.offset === undefined ? 0 : unsigned(values.offset, 'offset');
       output = audit(entry, offset, limit ?? 100);

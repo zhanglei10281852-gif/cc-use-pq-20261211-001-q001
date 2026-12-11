@@ -1,5 +1,7 @@
 import { MAX_CAPTURE_BYTES, sha256, readCapture } from '../wire/frame.mjs';
-import { readRegular } from './checkpoints.mjs';
+import { sliceLogical } from '../wire/logical.mjs';
+import { readRegular, requireMatchingInputs } from './checkpoints.mjs';
+import { loadVolumeManifest } from './volumes.mjs';
 
 function matchCapture(entry, capturePath) {
   const bytes = readRegular(capturePath, MAX_CAPTURE_BYTES);
@@ -150,6 +152,153 @@ export function witnessCycle(entry, capturePath, key) {
     examinedEnd: cursor,
     points,
     anchorSources: resolveAnchors(events, bytes, points),
+    terminalOffset: cycle.closure?.reason === 'capture-ended' ? cycle.closure.offset : null
+  };
+}
+
+function decodeLogicalSource(plan, event) {
+  if (event.type === 'packet') {
+    const span = sliceLogical(plan, event.offset, event.end);
+    const digest = sha256(span);
+    if (event.digest !== digest) {
+      throw new Error('source bytes disagree with the indexed packet at ' + event.offset);
+    }
+    const [packet, ...extra] = readCapture(span);
+    if (packet.type !== 'packet' || extra.length !== 0 || packet.end !== span.length ||
+        packet.seq !== event.seq || packet.boot !== event.boot || packet.tick !== event.tick ||
+        packet.name !== event.name || packet.fault !== event.fault) {
+      throw new Error('indexed frame disagrees with the logical source at ' + event.offset);
+    }
+    const volumeTraces = (event.sources ?? []).map(ref => {
+      const entry = plan.entries.find(candidate => candidate.id === ref.volumeId);
+      if (!entry?.bytes) {
+        throw new Error('indexed provenance volume is unavailable: ' + ref.volumeId);
+      }
+      const fileSlice = entry.bytes.subarray(ref.offset, ref.end);
+      const logicalLo = entry.logicalStart + (ref.offset - entry.physicalStart) - event.offset;
+      const logicalHi = entry.logicalStart + (ref.end - entry.physicalStart) - event.offset;
+      if (logicalLo < 0 || logicalHi > span.length ||
+          !span.subarray(logicalLo, logicalHi).equals(fileSlice)) {
+        throw new Error('provenance slice does not map to the logical frame at ' + event.offset);
+      }
+      return {
+        volumeId: ref.volumeId,
+        physicalOffset: ref.offset,
+        physicalEnd: ref.end,
+        digest: sha256(fileSlice),
+        hex: fileSlice.toString('hex')
+      };
+    });
+    return {
+      offset: event.offset,
+      end: event.end,
+      digest,
+      type: event.type,
+      hex: span.toString('hex'),
+      packet: {
+        name: packet.name,
+        boot: packet.boot,
+        seq: packet.seq,
+        tick: packet.tick,
+        body: packet.body ?? null,
+        fault: packet.fault ?? null
+      },
+      provenance: event.sources ?? [],
+      volumeTraces
+    };
+  }
+  if (event.type === 'discarded-bytes') {
+    const span = sliceLogical(plan, event.offset, event.end);
+    return {
+      offset: event.offset,
+      end: event.end,
+      digest: sha256(span),
+      type: event.type,
+      hex: null,
+      reasons: event.candidates,
+      provenance: event.sources ?? []
+    };
+  }
+  if (event.type === 'overlap-conflict') {
+    return {
+      offset: event.offset,
+      end: event.end,
+      digest: null,
+      type: event.type,
+      hex: null,
+      conflict: true,
+      sources: event.sources
+    };
+  }
+  if (event.type === 'storage-gap') {
+    return { offset: event.offset, end: event.end, digest: null, type: event.type, hex: null, reason: 'storage-gap' };
+  }
+  if (event.type === 'missing-volume') {
+    return {
+      offset: event.offset,
+      end: event.end,
+      digest: null,
+      type: event.type,
+      hex: null,
+      volumeId: event.volumeId ?? null,
+      volumeIds: event.volumeIds ?? []
+    };
+  }
+  throw new Error('unsupported indexed event type ' + event.type);
+}
+
+function resolveLogicalAnchors(events, plan, points) {
+  const offsets = new Set();
+  const anchors = [];
+  for (const { evidence, source } of points) {
+    const offset = evidence.time?.utc?.anchorOffset;
+    if (offset === undefined || offsets.has(offset)) {
+      continue;
+    }
+    const event = events.find(candidate => candidate.offset === offset);
+    if (!event || event.name !== 'SYNC' || event.outcome !== 'sync' ||
+        offset > source.offset || event.boot !== source.packet?.boot) {
+      throw new Error('saved anchor does not resolve to an accepted SYNC packet');
+    }
+    offsets.add(offset);
+    anchors.push(decodeLogicalSource(plan, event));
+  }
+  return anchors;
+}
+
+export function witnessVolumeCycle(entry, manifestPath, key) {
+  if (!entry) {
+    throw new Error('case has no committed checkpoint');
+  }
+  const loaded = loadVolumeManifest(manifestPath);
+  // The calibration hash is part of every checkpoint identity; witness does not
+  // load the calibration file itself. Require the volume set to be the exact
+  // immutable inputs recorded by the selected generation.
+  const identity = { ...loaded.identity, calibrationSha256: entry.body.identity.calibrationSha256 };
+  requireMatchingInputs(entry, identity);
+
+  const { active, cycles, events, cursor } = entry.body.state;
+  const cycle = cycles.find(candidate => candidate.key === key) ?? (active?.key === key ? active : null);
+  if (!cycle) {
+    throw new Error('no cycle with that key in the committed evidence');
+  }
+  const points = collectPoints(cycle).map(({ role, evidence }) => {
+    const event = indexedEvent(events, evidence);
+    const source = decodeLogicalSource(loaded.plan, event);
+    comparePoint(cycle, role, evidence, source);
+    return { role, evidence, source };
+  });
+  return {
+    schema: 1,
+    checkpoint: entry.hash,
+    source: 'volumes',
+    manifestSha256: loaded.manifestSha256,
+    volumes: loaded.identity.volumes,
+    key,
+    status: cycle.status ?? 'open',
+    examinedEnd: cursor,
+    points,
+    anchorSources: resolveLogicalAnchors(events, loaded.plan, points),
     terminalOffset: cycle.closure?.reason === 'capture-ended' ? cycle.closure.offset : null
   };
 }

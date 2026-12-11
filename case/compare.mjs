@@ -72,10 +72,24 @@ function addedCoverage(left, right) {
   }
   const added = right.events.slice(before);
   const counts = new Map();
+  const breakCounts = new Map();
   let discardedBytes = 0;
+  let storageGapBytes = 0;
+  let missingVolumeBytes = 0;
+  let conflictBytes = 0;
   for (const event of added) {
+    const span = event.end - event.offset;
     if (event.type === 'discarded-bytes') {
-      discardedBytes += event.end - event.offset;
+      discardedBytes += span;
+    } else if (event.type === 'storage-gap') {
+      storageGapBytes += span;
+      breakCounts.set(event.type, (breakCounts.get(event.type) ?? 0) + 1);
+    } else if (event.type === 'missing-volume') {
+      missingVolumeBytes += span;
+      breakCounts.set(event.type, (breakCounts.get(event.type) ?? 0) + 1);
+    } else if (event.type === 'overlap-conflict') {
+      conflictBytes += span;
+      breakCounts.set(event.type, (breakCounts.get(event.type) ?? 0) + 1);
     } else {
       counts.set(event.outcome, (counts.get(event.outcome) ?? 0) + 1);
     }
@@ -85,6 +99,10 @@ function addedCoverage(left, right) {
     toOffset: right.cursor,
     events: added.length,
     discardedBytes,
+    storageGapBytes,
+    missingVolumeBytes,
+    conflictBytes,
+    breakCounts: Object.fromEntries(breakCounts),
     packetOutcomes: Object.fromEntries(counts)
   };
 }
@@ -110,6 +128,34 @@ function bootChanges(left, right) {
   return transitions;
 }
 
+function ledgerDelta(leftRecords, rightRecords) {
+  const known = new Set((leftRecords ?? []).map(record => JSON.stringify(record)));
+  const added = [];
+  for (const record of rightRecords ?? []) {
+    const serialized = JSON.stringify(record);
+    if (!known.has(serialized)) {
+      added.push(record);
+      known.add(serialized);
+    }
+  }
+  return { before: (leftRecords ?? []).length, after: (rightRecords ?? []).length, added };
+}
+
+function volumeChanges(left, right) {
+  if (!left.volume && !right.volume) {
+    return null;
+  }
+  if (!left.volume || !right.volume) {
+    throw new Error('volume ledger presence changed between committed generations');
+  }
+  return {
+    manifestSha256: right.volume.manifestSha256,
+    logicalLength: right.volume.logicalLength,
+    overlaps: ledgerDelta(left.volume.overlaps, right.volume.overlaps),
+    conflicts: ledgerDelta(left.volume.conflicts, right.volume.conflicts)
+  };
+}
+
 export function compare(casePath, from, to) {
   const [earlier, later] = selectPair(casePath, from, to);
   const left = earlier.body.state;
@@ -122,6 +168,7 @@ export function compare(casePath, from, to) {
     windowBefore: visibleWindow(left.active),
     windowAfter: visibleWindow(right.active),
     resolvedCycles: addedCycles(left, right),
-    boots: bootChanges(left, right)
+    boots: bootChanges(left, right),
+    volume: volumeChanges(left, right)
   };
 }

@@ -7,6 +7,8 @@
   "scripts": {
     "test": "node --test",
     "build": "node scripts/check-sources.mjs",
-    "acceptance": "node scripts/acceptance.mjs"
+    "acceptance": "node scripts/acceptance.mjs && node scripts/volume-acceptance.mjs",
+    "acceptance:volumes": "node scripts/volume-acceptance.mjs",
+    "bench:volumes": "node samples/volumes-bench.mjs"
   }
 }
